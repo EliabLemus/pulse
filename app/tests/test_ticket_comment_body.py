@@ -1,5 +1,5 @@
-
 """Regression: comment body drops the author prefix when a per-user key exists."""
+
 from unittest.mock import patch
 
 from src.modules.standup.handlers import _ticket_comment_body
