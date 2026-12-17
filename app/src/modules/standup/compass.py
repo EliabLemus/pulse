@@ -205,6 +205,22 @@ class CompassClient:
         context.update(assignments)
         return context
 
+    def done_sprint_assignments(self, emails: list[str], *, team: str) -> dict[str, list[dict]]:
+        assignments = {email.strip().lower(): [] for email in emails if isinstance(email, str) and email.strip()}
+        if not assignments:
+            return assignments
+        sprint = _mcp_text_json(self._call_mcp("get_active_sprint", {"team": team}))
+        if sprint.get("active") is True:
+            for task in sprint.get("tasks") or []:
+                if not isinstance(task, dict) or task.get("statusCategory") != "done" or not task.get("key"):
+                    continue
+                email = _assignee_email(task.get("assigneeEmail") or task.get("assignee"))
+                if email in assignments:
+                    assignments[email].append(
+                        {field: task.get(field) for field in ("key", "title", "status", "statusCategory")}
+                    )
+        return assignments
+
 
 def _sleep_backoff(attempt: int) -> None:
     """Exponential backoff between connection retries: 1s, 2s, 4s, ..."""

@@ -129,16 +129,20 @@ def changed_guided_comments(previous_entries: list[dict], comments: list[dict[st
     ``previous_entries`` are the per-ticket entries captured when the edit
     session was opened; ``comments`` are the freshly built jobs.
     """
-    previous: dict[str, str] = {}
+    previous: dict[tuple[str, bool], str] = {}
     for entry in previous_entries or []:
         key = str(entry.get("ticket_key") or "")
         if not key:
             continue
-        previous[key] = "Sin avances hoy" if entry.get("blocked") else str(entry.get("answer") or "")
+        previous[key, entry.get("allow_done") is True] = (
+            "Sin avances hoy" if entry.get("blocked") else str(entry.get("answer") or "")
+        )
     changed: list[dict[str, str]] = []
     for comment in comments or []:
         key = str(comment.get("ticket_key") or "")
-        body = str(comment.get("body") or "").split("\n", 1)[-1]
-        if previous.get(key, "") != body:
+        body = str(comment.get("body") or "")
+        if body.startswith("Avance de ") and ":\n" in body:
+            body = body.split(":\n", 1)[1]
+        if previous.get((key, comment.get("allow_done") is True), "") != body:
             changed.append(comment)
     return changed

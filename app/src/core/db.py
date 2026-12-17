@@ -507,10 +507,13 @@ def _normalise_snapshot_email(value: object) -> str:
     return email if _SNAPSHOT_EMAIL_RE.fullmatch(email) else ""
 
 
-def replace_compass_task_snapshots(team_id: str, assignments: dict[str, list[dict]]) -> None:
+def replace_compass_task_snapshots(
+    team_id: str, assignments: dict[str, list[dict]], done_assignments: dict[str, list[dict]] | None = None
+) -> None:
     """Atomically replace the latest read-only Compass task snapshots for a team."""
+    done = {_normalise_snapshot_email(k): v for k, v in (done_assignments or {}).items()}
     rows = [
-        (team_id, email, json.dumps(list(tasks or [])))
+        (team_id, email, json.dumps(list(tasks or [])), json.dumps(done.get(email) or []))
         for raw_email, tasks in assignments.items()
         if (email := _normalise_snapshot_email(raw_email))
     ]
@@ -520,13 +523,35 @@ def replace_compass_task_snapshots(team_id: str, assignments: dict[str, list[dic
         with conn.cursor() as cur:
             cur.executemany(
                 """
-                INSERT INTO compass_task_snapshots (team_id, email, tasks, fetched_at)
-                VALUES (%s, %s, %s::jsonb, NOW())
+                INSERT INTO compass_task_snapshots (team_id, email, tasks, done_tasks, fetched_at)
+                VALUES (%s, %s, %s::jsonb, %s::jsonb, NOW())
                 ON CONFLICT (team_id, email) DO UPDATE
-                SET tasks = EXCLUDED.tasks, fetched_at = NOW()
+                SET tasks = EXCLUDED.tasks, done_tasks = EXCLUDED.done_tasks, fetched_at = NOW()
                 """,
                 rows,
             )
+
+
+def _compass_snapshot_max_age_minutes() -> int:
+    from src.modules.standup.compass_context import SNAPSHOT_MAX_AGE_MINUTES
+
+    return SNAPSHOT_MAX_AGE_MINUTES
+
+
+def get_done_compass_tasks(team_id: str, email: str) -> list[dict]:
+    """Return the member's selectable closures from a fresh sprint snapshot."""
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT done_tasks FROM compass_task_snapshots
+                WHERE team_id = %s AND email = %s
+                  AND fetched_at > NOW() - (%s * INTERVAL '1 minute')
+                """,
+                (team_id, _normalise_snapshot_email(email), _compass_snapshot_max_age_minutes()),
+            )
+            row = cur.fetchone()
+    return list(row[0] or []) if row else []
 
 
 def get_fresh_compass_task_snapshots(
@@ -593,7 +618,6 @@ def compass_snapshot_freshness() -> dict[str, Any]:
 
 def stale_compass_snapshot_teams() -> list[str]:
     """Teams whose newest snapshot is at least ``minutes`` old (database clock)."""
-    from src.modules.standup.compass_context import SNAPSHOT_MAX_AGE_MINUTES
 
     with db_conn() as conn:
         with conn.cursor() as cur:
@@ -604,7 +628,7 @@ def stale_compass_snapshot_teams() -> list[str]:
                 GROUP BY team_id
                 HAVING MAX(fetched_at) < NOW() - (%s * INTERVAL '1 minute')
                 """,
-                (SNAPSHOT_MAX_AGE_MINUTES,),
+                (_compass_snapshot_max_age_minutes(),),
             )
             rows = cur.fetchall()
     return sorted(str(row[0]) for row in rows)

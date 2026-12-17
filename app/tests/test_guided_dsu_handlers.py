@@ -1205,3 +1205,97 @@ class TestRefreshSessionCompassTasks:
             handlers._refresh_session_compass_tasks("T1", "U1", session)
 
         assert [t["key"] for t in session.compass_tasks] == ["TECH-8"]
+
+
+@pytest.mark.parametrize(
+    ("key", "note", "errors"),
+    [
+        (None, "Lo terminé", {"closure_ticket": "Elige el ticket de la lista"}),
+        ("TECH-9", " ", {"closure_note": "Escribe qué cerraste"}),
+        ("TECH-404", "Lo terminé", {"closure_ticket": "Elige el ticket de la lista"}),
+    ],
+)
+def test_closure_requires_listed_ticket_and_note(key, note, errors):
+    _guided_session(done_tasks=[{"key": "TECH-9", "title": "Migración"}], wizard_step=1)
+    ack = AckRecorder()
+    _registered()[("view", "guided_standup_modal")](
+        ack,
+        _view_body(
+            {
+                "closure_ticket": {"value": {"selected_option": {"value": key} if key else None}},
+                "closure_note": {"value": {"value": note}},
+            }
+        ),
+        MagicMock(),
+    )
+    assert ack.calls == [{"response_action": "errors", "errors": errors}]
+
+
+def test_closure_navigation_and_durable_delivery(monkeypatch):
+    from src.modules.standup import user_keys
+
+    monkeypatch.setattr(user_keys, "active_key_for_user", lambda _: "cmp_user")
+    session = _guided_session(done_tasks=[{"key": "TECH-9", "title": "Migración"}], schedule_id=1)
+    registered = _registered()
+    submit = registered[("view", "guided_standup_modal")]
+    client = MagicMock()
+    ack = AckRecorder()
+    submit(
+        ack,
+        _view_body({"sin_avances_resto": {"value": {"selected_options": [{"value": "sin_avances_resto"}]}}}),
+        client,
+    )
+    modal = ack.calls[-1]["view"]
+    select, note, back = modal["blocks"][-3:]
+    assert select["optional"] and note["optional"]
+    assert select["label"]["text"] == "¿Cerraste algún ticket ayer?"
+    assert select["element"]["type"] == "static_select"
+    assert select["element"]["placeholder"]["text"] == "Ninguno"
+    assert select["element"]["options"][0]["text"]["text"] == "TECH-9 — Migración"
+    assert note["label"]["text"] == "¿Qué avance cerró el ticket?"
+    assert note["element"]["type"] == "plain_text_input"
+    assert back["block_id"] == "guided_nav"
+    values = {
+        "closure_ticket": {"value": {"selected_option": {"value": "TECH-9"}}},
+        "closure_note": {"value": {"value": "Validé el traslado"}},
+    }
+    submit(ack, _view_body(values), client)
+    assert _has_block(ack.calls[-1]["view"], "focus_primary_ticket")
+    registered[("action", "guided_back")](ack, _view_body({}), client)
+    select, note, _ = client.views_update.call_args.kwargs["view"]["blocks"][-3:]
+    assert select["element"]["initial_option"]["value"] == "TECH-9"
+    assert note["element"]["initial_value"] == "Validé el traslado"
+    submit(ack, _view_body(values), client)
+    assert session.wizard_answers["closure_ticket"] == "TECH-9"
+    session.wizard_step = 3
+    with (
+        patch.object(handlers, "_persist_guided_submission", return_value=9) as saved,
+        patch.object(handlers, "claim_guided_delivery", return_value=None),
+    ):
+        submit(ack, _view_body({}), client)
+    payload = saved.call_args.kwargs
+    expected = "*Cierres*\n• <https://compass.zubale.com/portal/tasks/TECH-9|TECH-9> — Migración: Validé el traslado"
+    assert expected in payload["channel_text"]
+    assert any(block.get("text", {}).get("text") == expected for block in payload["channel_blocks"])
+    assert payload["comments"] == [{"ticket_key": "TECH-9", "body": "Validé el traslado", "allow_done": True}]
+
+
+def test_done_only_snapshot_opens_closure_first_and_can_skip_to_focus(monkeypatch):
+    import src.core.db as db
+    from src.core.state import _deserialize, _serialize
+
+    monkeypatch.setattr(db, "get_member_email", lambda *args: "ana@example.com")
+    monkeypatch.setattr(db, "get_done_compass_tasks", lambda *args: [{"key": "OPS-9", "title": "Migración"}])
+    session = _guided_session(compass_tasks=[], compass_context_state="fresh_empty")
+    client = MagicMock()
+    ack = AckRecorder()
+    registered = _registered()
+    registered[("action", "fill_in_form")](ack, _form_body(), client)
+    assert _has_block(client.views_open.call_args.kwargs["view"], "closure_ticket")
+    registered[("view", "guided_standup_modal")](ack, _view_body({}), client)
+    assert _has_block(ack.calls[-1]["view"], "focus_primary_ticket")
+    assert _deserialize(_serialize(session)).done_tasks == session.done_tasks
+    legacy = _deserialize({"cache_key": "T1:U1", "wizard_step": 1})
+    assert legacy.done_tasks == [] and legacy.wizard_answers.get("closure_ticket") is None
+    message = handlers.build_guided_channel_message("U1", [], session.wizard_answers)
+    assert "*Cierres*" not in str(message)

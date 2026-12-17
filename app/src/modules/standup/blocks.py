@@ -916,12 +916,20 @@ def standup_form_modal(questions: list[str], standup_name: str, previous_answers
     }
 
 
+def guided_steps(tasks: list[dict], done_tasks: list[dict]) -> list[str]:
+    steps = ["progress"] if tasks or not done_tasks else []
+    if done_tasks:
+        steps.append("closure")
+    return [*steps, "focus", "blockers"]
+
+
 def guided_standup_modal(
     standup_name: str,
     tasks: list[dict],
     *,
     step: int,
     answers: dict,
+    done_tasks: list[dict] | None = None,
     today: str | None = None,
 ) -> dict:
     """Build one step of the Compass-aware DSU wizard.
@@ -929,20 +937,21 @@ def guided_standup_modal(
     The caller owns navigation and persistence. This pure builder never calls
     Compass; it renders the task data already captured in the session.
     """
-    step = max(0, min(step, 2))
+    steps = guided_steps(tasks, done_tasks or [])
+    step = max(0, min(step, len(steps) - 1))
     today_date = _parse_iso_date(today) or datetime.now(timezone.utc).date()
     task_lines = _guided_ticket_lines(tasks, today_date)
     blocks: list[dict] = [
         {
             "type": "context",
             "block_id": "guided_step",
-            "elements": [{"type": "mrkdwn", "text": f"*Paso {step + 1}/3* · DSU guiado"}],
+            "elements": [{"type": "mrkdwn", "text": f"*Paso {step + 1}/{len(steps)}* · DSU guiado"}],
         }
     ]
     # The modal's own submit is Siguiente/Enviar, so navigation inside the body
     # is only ever "go back a step". It is appended after the step content so it
     # stays immediately above Slack's fixed Cancelar/Siguiente or Cancelar/Enviar footer.
-    if step == 0:
+    if steps[step] == "progress":
         blocks.append(
             {
                 "type": "section",
@@ -1025,7 +1034,59 @@ def guided_standup_modal(
                 },
             }
         )
-    elif step == 1:
+    elif steps[step] == "closure":
+        options = [
+            {
+                "value": task["key"],
+                "text": {"type": "plain_text", "text": f"{task['key']} — {str(task.get('title') or '')[:60]}"[:75]},
+            }
+            for task in done_tasks or []
+        ]
+        choices = {"options": options}
+        if len(options) > 100:
+            choices = {
+                "option_groups": [
+                    {
+                        "label": {
+                            "type": "plain_text",
+                            "text": f"Tickets {start + 1}–{min(start + 100, len(options))}",
+                        },
+                        "options": options[start : start + 100],
+                    }
+                    for start in range(0, len(options), 100)
+                ]
+            }
+        selected = _find_option(options, answers.get("closure_ticket"))
+        blocks.extend(
+            [
+                {
+                    "type": "input",
+                    "block_id": "closure_ticket",
+                    "optional": True,
+                    "label": {"type": "plain_text", "text": "¿Cerraste algún ticket ayer?"},
+                    "element": {
+                        "type": "static_select",
+                        "action_id": "value",
+                        **choices,
+                        "placeholder": {"type": "plain_text", "text": "Ninguno"},
+                        **({"initial_option": selected} if selected else {}),
+                    },
+                },
+                {
+                    "type": "input",
+                    "block_id": "closure_note",
+                    "optional": True,
+                    "label": {"type": "plain_text", "text": "¿Qué avance cerró el ticket?"},
+                    "element": {
+                        "type": "plain_text_input",
+                        "action_id": "value",
+                        "max_length": 1000,
+                        **({"initial_value": answers["closure_note"]} if answers.get("closure_note") else {}),
+                    },
+                },
+            ]
+        )
+    elif steps[step] == "focus":
         blocks.append(
             {
                 "type": "section",
@@ -1170,7 +1231,7 @@ def guided_standup_modal(
         "type": "modal",
         "callback_id": "guided_standup_modal",
         "title": {"type": "plain_text", "text": standup_name[:24]},
-        "submit": {"type": "plain_text", "text": "Enviar" if step == 2 else "Siguiente"},
+        "submit": {"type": "plain_text", "text": "Enviar" if steps[step] == "blockers" else "Siguiente"},
         "close": {"type": "plain_text", "text": "Cancelar"},
         "blocks": blocks,
     }

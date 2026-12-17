@@ -10,6 +10,7 @@ from src.modules.standup.comment_jobs import (
     claim_pending_comment_jobs,
     mark_comment_delivered,
     mark_comment_retryable,
+    mark_comment_skipped,
     mark_comment_unknown,
     mark_stale_guided_deliveries_unknown,
     mark_stale_processing_comments_unknown,
@@ -44,11 +45,25 @@ def run_pending_comments(api_key: str, *, limit: int = 25) -> dict[str, int]:
         "impersonated": 0,
         "unknown": mark_stale_guided_deliveries_unknown() + mark_stale_processing_comments_unknown(),
     }
+    mock_writes = os.environ.get("PULSE_COMPASS_WRITE_MODE", "").strip().lower() == "mock"
     for job in claim_pending_comment_jobs(limit):
         job_id = int(job["id"])
         client, impersonated = _client_for(job.get("user_id"), api_key, clients)
+        ticket_key = str(job["ticket_key"])
+        # Only the explicit closure picker may write to a completed ticket.
+        if not mock_writes and job.get("allow_done") is not True:
+            try:
+                ticket = client.get_ticket(ticket_key)
+            except Exception as exc:
+                # A failed read cannot have posted the comment.
+                mark_comment_retryable(job_id, str(exc))
+                result["retryable"] = result.get("retryable", 0) + 1
+                continue
+            if ticket.get("statusCategory") == "done":
+                mark_comment_skipped(job_id)
+                continue
         try:
-            _post_with_pre_flight_retries(client, str(job["ticket_key"]), str(job["body"]))
+            _post_with_pre_flight_retries(client, ticket_key, str(job["body"]))
         except CompassPreFlightError as exc:
             # Compass never saw the request, so the job is still safe to
             # hand back to the queue for a later worker run.

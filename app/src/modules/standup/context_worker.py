@@ -26,9 +26,11 @@ def refresh_compass_task_snapshots(
     emails = sorted(
         {email for member in db.get_active_members(team_id) if (email := _normalize_email(member.get("email")))}
     )
-    assignments = client_factory(api_key).active_sprint_assignments(emails, team=compass_team)
+    client = client_factory(api_key)
+    assignments = client.active_sprint_assignments(emails, team=compass_team)
     snapshots = {email: list(assignments.get(email) or []) for email in emails}
-    db.replace_compass_task_snapshots(team_id, snapshots)
+    done = client.done_sprint_assignments(emails, team=compass_team)
+    db.replace_compass_task_snapshots(team_id, snapshots, done)
     return {"members": len(emails), "snapshots": len(snapshots)}
 
 

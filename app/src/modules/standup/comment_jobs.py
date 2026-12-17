@@ -22,7 +22,8 @@ def save_guided_submission(
     channel_id: str,
     channel_text: str,
     channel_blocks: list[dict[str, Any]],
-    comments: list[dict[str, str]],
+    comments: list[dict],
+    closure: dict | None = None,
 ) -> int:
     """Atomically save a guided DSU, its root delivery, and comment jobs.
 
@@ -36,11 +37,21 @@ def save_guided_submission(
             cur.execute(
                 """
                 INSERT INTO standups
-                    (team_id, user_id, yesterday, today, blockers, has_blockers, schedule_id, standup_date)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    (team_id, user_id, yesterday, today, blockers, has_blockers, schedule_id, standup_date, closure)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (team_id, user_id, yesterday, today, blocker_text, has_blockers, schedule_id, standup_date),
+                (
+                    team_id,
+                    user_id,
+                    yesterday,
+                    today,
+                    blocker_text,
+                    has_blockers,
+                    schedule_id,
+                    standup_date,
+                    db.psycopg2.extras.Json(closure) if closure else None,
+                ),
             )
             row = cur.fetchone()
             if not row:
@@ -66,10 +77,17 @@ def save_guided_submission(
             for comment in comments:
                 cur.execute(
                     """
-                    INSERT INTO compass_comment_jobs (standup_id, team_id, user_id, ticket_key, body)
-                    VALUES (%s, %s, %s, %s, %s)
+                    INSERT INTO compass_comment_jobs (standup_id, team_id, user_id, ticket_key, body, allow_done)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (standup_id, team_id, user_id, comment["ticket_key"], comment["body"]),
+                    (
+                        standup_id,
+                        team_id,
+                        user_id,
+                        comment["ticket_key"],
+                        comment["body"],
+                        comment.get("allow_done") is True,
+                    ),
                 )
     logger.info("Queued guided delivery for standup %s with %s comments", standup_id, len(comments))
     return standup_id
@@ -85,7 +103,6 @@ def get_guided_delivery(standup_id: int) -> dict[str, Any] | None:
                        channel_id, channel_text, channel_blocks, state, message_ts
                 FROM guided_standup_deliveries
                 WHERE standup_id = %s
-                ORDER BY id
                 LIMIT 1
                 """,
                 (standup_id,),
@@ -100,7 +117,8 @@ def update_guided_submission(
     answers: list[str],
     channel_text: str,
     channel_blocks: list[dict[str, Any]],
-    comments: list[dict[str, str]],
+    comments: list[dict],
+    closure: dict | None = None,
 ) -> bool:
     """Update an existing guided standup in place for an in-window edit.
 
@@ -120,10 +138,17 @@ def update_guided_submission(
             cur.execute(
                 """
                 UPDATE standups
-                SET yesterday = %s, today = %s, blockers = %s, has_blockers = %s
+                SET yesterday = %s, today = %s, blockers = %s, has_blockers = %s, closure = %s
                 WHERE id = %s
                 """,
-                (yesterday, today, blocker_text, has_blockers, standup_id),
+                (
+                    yesterday,
+                    today,
+                    blocker_text,
+                    has_blockers,
+                    db.psycopg2.extras.Json(closure) if closure else None,
+                    standup_id,
+                ),
             )
             cur.execute(
                 """
@@ -135,21 +160,29 @@ def update_guided_submission(
                 (channel_text, db.psycopg2.extras.Json(channel_blocks), standup_id),
             )
             re_armed = cur.rowcount > 0
+            cur.execute(
+                """
+                DELETE FROM compass_comment_jobs
+                WHERE standup_id = %s AND allow_done AND state = 'pending'
+                  AND ticket_key IS DISTINCT FROM %s
+                """,
+                (standup_id, closure["closure_ticket"] if closure else None),
+            )
             for comment in comments:
                 cur.execute(
                     """
                     DELETE FROM compass_comment_jobs
-                    WHERE standup_id = %s AND ticket_key = %s AND state = 'pending'
+                    WHERE standup_id = %s AND ticket_key = %s AND allow_done = %s AND state = 'pending'
                     """,
-                    (standup_id, comment["ticket_key"]),
+                    (standup_id, comment["ticket_key"], comment.get("allow_done") is True),
                 )
                 cur.execute(
                     """
-                    INSERT INTO compass_comment_jobs (standup_id, team_id, user_id, ticket_key, body)
-                    SELECT standup_id, team_id, user_id, %s, %s
+                    INSERT INTO compass_comment_jobs (standup_id, team_id, user_id, ticket_key, body, allow_done)
+                    SELECT standup_id, team_id, user_id, %s, %s, %s
                     FROM guided_standup_deliveries WHERE standup_id = %s LIMIT 1
                     """,
-                    (comment["ticket_key"], comment["body"], standup_id),
+                    (comment["ticket_key"], comment["body"], comment.get("allow_done") is True, standup_id),
                 )
     logger.info(
         "Updated guided submission %s with %s changed comments (delivery re-armed: %s)",
@@ -252,12 +285,24 @@ def claim_pending_comment_jobs(limit: int) -> list[dict[str, Any]]:
         SET state = 'processing', claimed_at = NOW()
         FROM selected
         WHERE jobs.id = selected.id
-        RETURNING jobs.id, jobs.user_id, jobs.ticket_key, jobs.body
+        RETURNING jobs.id, jobs.user_id, jobs.ticket_key, jobs.body, jobs.allow_done
     """
     with db.db_conn() as conn:
         with conn.cursor(cursor_factory=db.psycopg2.extras.RealDictCursor) as cur:
             cur.execute(sql, (bounded_limit,))
             return [dict(row) for row in cur.fetchall()]
+
+
+def mark_comment_skipped(job_id: int) -> None:
+    with db.db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE compass_comment_jobs SET state = 'skipped', detail = 'ticket done'
+                WHERE id = %s AND state = 'processing'
+            """,
+                (job_id,),
+            )
 
 
 def mark_comment_delivered(job_id: int) -> None:

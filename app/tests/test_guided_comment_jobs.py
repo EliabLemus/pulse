@@ -229,3 +229,48 @@ def test_compass_client_mock_mode_never_calls_compass(monkeypatch):
     client.post_comment(" TECH-8 ", " Avance de Ana: Listo. ")
 
     client._call_mcp.assert_not_called()
+
+
+def test_worker_only_posts_to_done_for_closure_jobs(monkeypatch):
+    from src.modules.standup import comment_worker as worker
+
+    client = MagicMock()
+    client.get_ticket.return_value = {"statusCategory": "done"}
+    jobs = [
+        {"id": 1, "ticket_key": "OPS-1", "body": "Avance"},
+        {"id": 2, "ticket_key": "OPS-2", "body": "Cierre", "allow_done": True},
+    ]
+    monkeypatch.setattr(worker, "claim_pending_comment_jobs", lambda _: jobs)
+    for method in (
+        "mark_stale_processing_comments_unknown",
+        "mark_stale_guided_deliveries_unknown",
+        "mark_comment_delivered",
+        "mark_comment_skipped",
+    ):
+        monkeypatch.setattr(worker, method, MagicMock(return_value=0))
+    monkeypatch.setattr(worker, "CompassClient", lambda _: client)
+    worker.run_pending_comments("cmp_test")
+    client.post_comment.assert_called_once_with("OPS-2", "Cierre")
+    worker.mark_comment_skipped.assert_called_once()
+
+
+def test_failed_status_read_is_retryable_before_any_comment(monkeypatch):
+    from src.modules.standup import comment_worker as worker
+
+    client = MagicMock()
+    client.get_ticket.side_effect = TimeoutError("status unavailable")
+    monkeypatch.setattr(
+        worker, "claim_pending_comment_jobs", lambda _: [{"id": 3, "ticket_key": "OPS-3", "body": "Listo"}]
+    )
+    for method in (
+        "mark_stale_processing_comments_unknown",
+        "mark_stale_guided_deliveries_unknown",
+        "mark_comment_retryable",
+        "mark_comment_unknown",
+    ):
+        monkeypatch.setattr(worker, method, MagicMock(return_value=0))
+    monkeypatch.setattr(worker, "CompassClient", lambda _: client)
+    result = worker.run_pending_comments("cmp_test")
+    assert result["retryable"] == 1
+    client.post_comment.assert_not_called()
+    worker.mark_comment_unknown.assert_not_called()

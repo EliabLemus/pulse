@@ -324,7 +324,8 @@ def _persist_guided_submission(
     answers: list[str],
     channel_text: str,
     channel_blocks: list[dict],
-    comments: list[dict[str, str]],
+    comments: list[dict],
+    closure: dict | None = None,
 ) -> int | None:
     """Persist a guided DSU and all delivery work atomically, without a Compass key."""
     if not session.schedule_id or not session.channel:
@@ -344,6 +345,7 @@ def _persist_guided_submission(
             channel_text=channel_text,
             channel_blocks=channel_blocks,
             comments=comments,
+            **({"closure": closure} if closure else {}),
         )
     except Exception as exc:
         logger.warning("Could not persist guided submission for %s/%s: %s", session.team_id, user_id, exc)
@@ -388,8 +390,9 @@ def _open_guided_edit_session(*, team_id: str, user_id: str, standup_id: int, tr
         live is not None
         and getattr(live, "guided_edit", False)
         and live.guided_submission_id == standup_id
-        and live.compass_tasks
+        and (live.compass_tasks or live.done_tasks)
     ):
+        done_tasks = live.done_tasks
         compass_tasks = live.compass_tasks
         wizard_answers = dict(live.wizard_answers or {})
         entries = list(live.guided_answers or [])
@@ -422,12 +425,20 @@ def _open_guided_edit_session(*, team_id: str, user_id: str, standup_id: int, tr
             except Exception as exc:
                 logger.warning("Guided edit %s could not load Compass snapshot: %s", standup_id, exc)
 
+            done_tasks = _read_done_tasks(team_id, user_id)
+            closure = prev.get("closure") or {}
+            if closure:
+                prev = {**prev, "yesterday": prev["yesterday"].removesuffix(_closure_section(closure)).rstrip()}
             rebuilt = rebuild_guided_edit(prev, snapshot_tasks)
             if rebuilt is None:
                 return False
             compass_tasks = rebuilt["compass_tasks"]
             wizard_answers = rebuilt["wizard_answers"]
             entries = rebuilt["entries"]
+            if closure:
+                wizard_answers.update(closure)
+                key = closure["closure_ticket"]
+                entries.append({"ticket_key": key, "answer": closure["closure_note"], "allow_done": True})
             try:
                 delivery = _get_guided_delivery_row(standup_id) or {}
                 channel = delivery.get("channel_id") or ""
@@ -448,6 +459,7 @@ def _open_guided_edit_session(*, team_id: str, user_id: str, standup_id: int, tr
         compass_tasks=compass_tasks,
     )
     session.wizard_step = 0
+    session.done_tasks = done_tasks
     session.wizard_answers = wizard_answers
     session.guided_submission_id = standup_id
     session.guided_edit = True
@@ -455,7 +467,9 @@ def _open_guided_edit_session(*, team_id: str, user_id: str, standup_id: int, tr
     state_store.save(session)
 
     if trigger_id:
-        modal = _blocks.guided_standup_modal(standup_name, compass_tasks, step=0, answers=wizard_answers)
+        modal = _blocks.guided_standup_modal(
+            standup_name, compass_tasks, step=0, answers=wizard_answers, done_tasks=done_tasks
+        )
         modal["private_metadata"] = cache_key
         client.views_open(trigger_id=trigger_id, view=modal)
     _say_once(client, user_id, "✏️ Vamos a actualizar tu avance por ticket: cambia solo lo que necesites.")
@@ -507,6 +521,34 @@ def _no_blockers_checked(values: dict) -> bool:
     """Whether the step-2 ``Sin bloqueos`` checkbox is selected in a payload."""
     selected = values.get("no_blockers", {}).get("no_blockers_toggle", {}).get("selected_options", [])
     return any(isinstance(option, dict) and option.get("value") == "no_blockers" for option in selected)
+
+
+def _read_done_tasks(team_id: str, user_id: str) -> list[dict]:
+    import src.core.db as db  # noqa: PLC0415
+
+    try:
+        email = db.get_member_email(team_id, user_id)
+        return db.get_done_compass_tasks(team_id, email) if email else []
+    except Exception as exc:
+        logger.warning("Could not read done tasks for %s/%s: %s", team_id, user_id, exc)
+        return []
+
+
+def _closure_fields(values: dict, tasks: list[dict]) -> tuple[dict, dict]:
+    option = values.get("closure_ticket", {}).get("value", {}).get("selected_option")
+    key = option.get("value") if isinstance(option, dict) else None
+    task = next((task for task in tasks if task["key"] == key), None)
+    note = (values.get("closure_note", {}).get("value", {}).get("value") or "").strip()
+    fields = {
+        "closure_ticket": task["key"] if task else None,
+        "closure_title": task.get("title") if task else None,
+        "closure_note": note or None,
+    }
+    if (note or key) and not task:
+        return fields, {"closure_ticket": "Elige el ticket de la lista"}
+    if task and not note:
+        return fields, {"closure_note": "Escribe qué cerraste"}
+    return fields, {}
 
 
 def _guided_focus_items(values: dict) -> tuple[list[dict[str, str]], dict[str, str]]:
@@ -621,7 +663,23 @@ def build_guided_channel_message(user_id: str, tasks: list[dict], answers: dict)
     focus_lines = _guided_focus_lines(tasks, answers)
     blockers = str(answers.get("blockers") or "").strip()
     ticket_sections = _ticket_progress_sections(tasks, answers)
-    return _build_channel_message(user_id, lines[3:], focus_lines, blockers, ticket_sections=ticket_sections)
+    return _build_channel_message(
+        user_id, lines[3:], focus_lines, blockers, ticket_sections=ticket_sections, closure=_closure_section(answers)
+    )
+
+
+def _closure_section(answers: dict) -> str:
+    from src.modules.standup.blocks import escape_mrkdwn  # noqa: PLC0415
+    from src.modules.standup.compass import portal_task_url_for_key  # noqa: PLC0415
+
+    key = answers.get("closure_ticket")
+    if not key:
+        return ""
+    url = portal_task_url_for_key(key)
+    identity = f"<{url}|{key}>" if url else escape_mrkdwn(key)
+    title = escape_mrkdwn(answers.get("closure_title") or "")
+    note = escape_mrkdwn(answers.get("closure_note") or "")
+    return f"*Cierres*\n• {identity} — {title}: {note}"
 
 
 def _build_channel_message(
@@ -631,12 +689,15 @@ def _build_channel_message(
     blockers: str,
     *,
     ticket_sections: list[dict] | None = None,
+    closure: str = "",
 ) -> dict:
     """Share the channel layout between guided and legacy captures."""
     from src.modules.standup import blockers as _blockers  # noqa: PLC0415
 
     lines = [f"*<@{user_id}>*", "*Avances*", "", *progress_lines]
     progress_text = "\n".join(progress_lines).strip()
+    if closure:
+        lines.extend(["", closure])
     if focus_lines:
         lines.extend(["", "*Foco de hoy*", *focus_lines])
     has_blockers = _blockers.reports_a_blocker(blockers)
@@ -656,6 +717,8 @@ def _build_channel_message(
             blocks.append(section)
     else:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*Avances*\n" + progress_text}})
+    if closure:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": closure}})
     blocks.extend(
         [
             {"type": "divider"},
@@ -1853,7 +1916,7 @@ def register_handlers(app: App) -> None:
         view = body.get("view") or {}
         cache_key = view.get("private_metadata") or f"{team_id}:{user_id}"
         session = state_store.get(cache_key)
-        if not session or not session.compass_tasks or session.wizard_step <= 0:
+        if not session or not (session.compass_tasks or session.done_tasks) or session.wizard_step <= 0:
             _say_session_expired(client, user_id)
             return
 
@@ -1867,11 +1930,15 @@ def register_handlers(app: App) -> None:
 
         answers = dict(session.wizard_answers or {})
         values = view.get("state", {}).get("values", {})
-        if session.wizard_step == 1:
+        current = _blocks.guided_steps(session.compass_tasks, session.done_tasks)[session.wizard_step]
+        if current == "closure":
+            fields, _ = _closure_fields(values, session.done_tasks)
+            answers.update(fields)
+        elif current == "focus":
             focus_items, errors = _guided_focus_items(values)
             if not errors:
                 answers["focus_items"] = focus_items
-        elif session.wizard_step == 2:
+        elif current == "blockers":
             if "no_blockers" in values:
                 answers["no_blockers"] = _no_blockers_checked(values)
             field = values.get("blockers", {}).get("value", {})
@@ -1891,6 +1958,7 @@ def register_handlers(app: App) -> None:
         modal = _blocks.guided_standup_modal(
             session.standup_name or "Standup",
             session.compass_tasks,
+            done_tasks=session.done_tasks,
             step=session.wizard_step,
             answers=answers,
         )
@@ -1910,7 +1978,7 @@ def register_handlers(app: App) -> None:
         view = body.get("view") or {}
         cache_key = view.get("private_metadata") or f"{team_id}:{user_id}"
         session = state_store.get(cache_key)
-        if not session or not session.compass_tasks:
+        if not session or not (session.compass_tasks or session.done_tasks):
             _say_session_expired(client, user_id)
             return
         if state_store.clear_guided_wizard_if_expired(cache_key):
@@ -1934,7 +2002,8 @@ def register_handlers(app: App) -> None:
         modal = _blocks.guided_standup_modal(
             session.standup_name or "Standup",
             session.compass_tasks,
-            step=2,
+            done_tasks=session.done_tasks,
+            step=session.wizard_step,
             answers=answers,
         )
         modal["private_metadata"] = cache_key
@@ -1958,7 +2027,7 @@ def register_handlers(app: App) -> None:
         # snapshot that read fresh-empty at the morning send — refreshes
         # BEFORE the guided/legacy decision: tasks moved to in-progress since
         # then must be visible. Sessions with no Compass context stay legacy.
-        if session.compass_tasks or session.compass_context_state == "fresh_empty":
+        if session.compass_tasks or session.done_tasks or session.compass_context_state == "fresh_empty":
             # Reopening a wizard abandoned past its TTL starts over: its step
             # renders a sprint snapshot that may no longer match Compass.
             if state_store.clear_guided_wizard_if_expired(cache_key):
@@ -1967,11 +2036,18 @@ def register_handlers(app: App) -> None:
             # The session may hold a snapshot from the morning DM. Tasks moved
             # to in-progress after that send must be visible here, so refresh
             # synchronously (fail-open, capped) before rendering the wizard.
-            _refresh_session_compass_tasks(team_id, user_id, session, timeout=2)
-        if session.compass_tasks:
+            if not session.wizard_step and not session.wizard_answers:
+                _refresh_session_compass_tasks(team_id, user_id, session, timeout=2)
+        if not session.wizard_step and not session.wizard_answers and not session.done_tasks:
+            session.done_tasks = _read_done_tasks(team_id, user_id)
+            if session.done_tasks:
+                session.started_at = datetime.now(timezone.utc)
+                state_store.save(session)
+        if session.compass_tasks or session.done_tasks:
             modal = _blocks.guided_standup_modal(
                 session.standup_name or "Standup",
                 session.compass_tasks,
+                done_tasks=session.done_tasks,
                 step=session.wizard_step,
                 answers=dict(session.wizard_answers or {}),
             )
@@ -2695,7 +2771,7 @@ def register_handlers(app: App) -> None:
         cache_key = body["view"].get("private_metadata") or f"{team_id}:{user_id}"
 
         session = state_store.get(cache_key)
-        if not session or not session.compass_tasks:
+        if not session or not (session.compass_tasks or session.done_tasks):
             ack()
             _say_session_expired(client, user_id)
             return
@@ -2711,7 +2787,8 @@ def register_handlers(app: App) -> None:
         import src.modules.standup.blocks as _blocks  # noqa: PLC0415
         from src.modules.standup.compass import is_substantive_ticket_text  # noqa: PLC0415
 
-        step = max(0, min(session.wizard_step, 2))
+        steps = _blocks.guided_steps(session.compass_tasks, session.done_tasks)
+        step = max(0, min(session.wizard_step, len(steps) - 1))
         answers = dict(session.wizard_answers or {})
         errors: dict[str, str] = {}
 
@@ -2720,7 +2797,7 @@ def register_handlers(app: App) -> None:
             rt = field.get("rich_text_value")
             return _blocks.rich_text_to_mrkdwn(rt) if rt else _blocks.escape_mrkdwn(field.get("value") or "")
 
-        if step == 0:
+        if steps[step] == "progress":
             progress: dict[str, str] = {}
             sin_avances: list[str] = []
             # One global mark: every ticket left without text counts as
@@ -2754,7 +2831,10 @@ def register_handlers(app: App) -> None:
                 answers["progress"] = progress
                 answers["sin_avances"] = sin_avances
                 answers["sin_avances_resto"] = ["sin_avances_resto"] if sin_avances_resto else []
-        elif step == 1:
+        elif steps[step] == "closure":
+            fields, errors = _closure_fields(values, session.done_tasks)
+            answers.update(fields)
+        elif steps[step] == "focus":
             focus_items, errors = _guided_focus_items(values)
             if not errors:
                 answers["focus_items"] = focus_items
@@ -2785,10 +2865,11 @@ def register_handlers(app: App) -> None:
         session.wizard_answers = answers
         state_store.save(session)
 
-        if step < 2:
+        if step < len(steps) - 1:
             modal = _blocks.guided_standup_modal(
                 session.standup_name or "Standup",
                 session.compass_tasks,
+                done_tasks=session.done_tasks,
                 step=step + 1,
                 answers=answers,
             )
@@ -2801,7 +2882,7 @@ def register_handlers(app: App) -> None:
         marked_sin_avances = set(answers.get("sin_avances") or [])
         progress_lines: list[str] = []
         comment_author = _guided_comment_author_name(client, user_id)
-        comments: list[dict[str, str]] = []
+        comments: list[dict] = []
         for task in session.compass_tasks:
             key = str(task.get("key") or "")
             text = str(progress_by_key.get(key) or "")
@@ -2810,6 +2891,17 @@ def register_handlers(app: App) -> None:
                 comments.append({"ticket_key": key, "body": _ticket_comment_body(user_id, comment_author, text)})
             elif key in marked_sin_avances:
                 progress_lines.append(f"{key}: Sin avances hoy")
+        closure = None
+        if answers.get("closure_ticket"):
+            closure = {field: answers[field] for field in ("closure_ticket", "closure_title", "closure_note")}
+            comments.append(
+                {
+                    "ticket_key": closure["closure_ticket"],
+                    "allow_done": True,
+                    "body": _ticket_comment_body(user_id, comment_author, closure["closure_note"]),
+                }
+            )
+            progress_lines.append(_closure_section(closure))
         question_answers = [
             "\n".join(progress_lines),
             "\n".join(
@@ -2840,6 +2932,7 @@ def register_handlers(app: App) -> None:
                 channel_text=channel_text,
                 channel_blocks=channel_blocks,
                 comments=changed,
+                closure=closure,
             )
             if not re_armed:
                 state_store.clear(cache_key)
@@ -2858,9 +2951,10 @@ def register_handlers(app: App) -> None:
                 channel_text=channel_text,
                 channel_blocks=channel_blocks,
                 comments=comments,
+                **({"closure": closure} if closure else {}),
             )
             if standup_id is None:
-                session.wizard_step = 2
+                session.wizard_step = len(steps) - 1
                 state_store.save(session)
                 _say_once(client, user_id, "⚠️ No pude guardar tu avance. Inténtalo de nuevo.")
                 return
@@ -2884,7 +2978,7 @@ def register_handlers(app: App) -> None:
         except Exception as exc:
             logger.warning("Could not post guided standup %s to channel: %s", standup_id, exc)
             mark_guided_delivery_unknown(standup_id, str(exc))
-            session.wizard_step = 2
+            session.wizard_step = len(steps) - 1
             state_store.save(session)
             _say_once(client, user_id, "⚠️ Guardé tu avance, pero no pude publicarlo en el canal. No lo reenvíes.")
             return

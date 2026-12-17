@@ -252,3 +252,18 @@ def test_portal_task_url_for_key_rejects_malformed_keys():
 
     for bad in ("", "TECH", "127", "TECH-", "TECH 127", "x <script>", "../../etc/passwd"):
         assert portal_task_url_for_key(bad) == ""
+
+
+def test_done_sprint_assignments_only_returns_owned_done_fields():
+    task = {"key": "OPS-9", "title": "Migración", "status": "Cerrado", "statusCategory": "done"}
+    tasks = [
+        {**task, "assignee": {"emailAddress": " ANA@example.com "}},
+        {**task, "assigneeEmail": "other@example.com"},
+        {**task, "assigneeEmail": "ana@example.com", "statusCategory": "active"},
+    ]
+    client = CompassClient("cmp_test")
+    client._call_mcp = MagicMock(
+        return_value={"content": [{"type": "text", "text": json.dumps({"active": True, "tasks": tasks})}]}
+    )
+    assert client.done_sprint_assignments(["Ana@example.com"], team="ops") == {"ana@example.com": [task]}
+    client._call_mcp.assert_called_once_with("get_active_sprint", {"team": "ops"})

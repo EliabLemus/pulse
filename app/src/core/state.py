@@ -67,6 +67,8 @@ class UserSession:
     guided_edit: bool = False  # True when the wizard reopens an existing guided submission
     guided_answers: list[dict] = field(default_factory=list)  # per-ticket snapshot for change detection
 
+    done_tasks: list[dict] = field(default_factory=list)
+
     @property
     def user_id(self) -> str:
         return self.cache_key.split(":", 1)[-1]
@@ -85,6 +87,7 @@ def _serialize(session: "UserSession") -> dict:
         "editing_standup_id": session.editing_standup_id,
         "edit_initial_answers": session.edit_initial_answers,
         "compass_tasks": session.compass_tasks,
+        "done_tasks": session.done_tasks,
         "compass_context_state": session.compass_context_state,
         "wizard_step": session.wizard_step,
         "wizard_answers": session.wizard_answers,
@@ -118,6 +121,7 @@ def _deserialize(data: dict) -> "UserSession":
         schedule_id=data.get("schedule_id"),
         editing_standup_id=data.get("editing_standup_id"),
         edit_initial_answers=data.get("edit_initial_answers") or [],
+        done_tasks=data.get("done_tasks") or [],
         compass_tasks=data.get("compass_tasks") or [],
         compass_context_state=data.get("compass_context_state", "unavailable"),
         wizard_step=data.get("wizard_step", 0),
@@ -193,7 +197,7 @@ class StateStore:
         A plain DM session never expires here.
         """
         session = self.get(cache_key)
-        if session is None or not session.compass_tasks:
+        if session is None or not (session.compass_tasks or session.done_tasks):
             return False
         now = now or datetime.now(timezone.utc)
         return now - session.started_at >= GUIDED_WIZARD_TTL

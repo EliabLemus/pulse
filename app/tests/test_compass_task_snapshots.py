@@ -58,3 +58,21 @@ def test_fresh_compass_task_snapshots_uses_database_now_and_normalized_emails(mo
         "eliab.lemus@zubale.com": [{"key": "TECH-8"}],
         "other@zubale.com": [{"key": "TECH-9"}],
     }
+
+
+def test_done_snapshot_written_and_empty_read(monkeypatch):
+    import json
+
+    import src.core.db as db
+
+    cursor = MagicMock()
+    monkeypatch.setattr(db, "db_conn", lambda: _db_conn(cursor))
+    tasks = [{"key": "OPS-9"}]
+    db.replace_compass_task_snapshots("T", {"ana@example.com": []}, {"ana@example.com": tasks})
+    sql, rows = cursor.executemany.call_args.args
+    assert "done_tasks = EXCLUDED.done_tasks" in sql
+    assert json.loads(rows[0][3]) == tasks
+    cursor.fetchone.return_value = ([],)
+    assert db.get_done_compass_tasks("T", " ANA@example.com ") == []
+    cursor.fetchone.return_value = (tasks,)
+    assert db.get_done_compass_tasks("T", " ANA@example.com ") == tasks

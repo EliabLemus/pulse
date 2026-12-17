@@ -181,3 +181,13 @@ def test_legacy_standup_form_modal_has_no_guided_back():
 
     assert "guided_back" not in _action_ids(legacy)
     assert legacy["callback_id"] == "standup_form_modal"
+
+
+def test_closure_picker_keeps_all_tickets_when_more_than_one_option_group_is_needed():
+    tasks = [{"key": f"OPS-{i}", "title": "M" * 80} for i in range(101)]
+    modal = guided_standup_modal("DSU", [], step=0, done_tasks=tasks, answers={"closure_ticket": "OPS-100"})
+    select = next(b["element"] for b in modal["blocks"] if b.get("block_id") == "closure_ticket")
+    groups = select["option_groups"]
+    assert all(len(group["options"]) <= 100 for group in groups)
+    assert select["initial_option"] == groups[-1]["options"][-1]
+    assert select["initial_option"]["text"]["text"] == "OPS-100 — " + "M" * 60
