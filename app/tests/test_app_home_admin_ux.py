@@ -110,3 +110,13 @@ def test_previous_standups_use_the_standups_own_questions_and_short_dates():
     assert "What shipped?" in text and "Yesterday" not in text
     assert "n/a" in text
     assert "—" not in text
+
+
+def test_vacation_return_buttons_and_banner_are_in_spanish():
+    view = blocks.app_home_view(standups=[], user_id="U1", on_vacation=True)
+    actions = [el for b in view["blocks"] for el in b.get("elements", []) if el.get("action_id") == "vacation_return"]
+    assert [el["text"]["text"] for el in actions] == ["Ya regresé"]
+    (banner,) = [b for b in view["blocks"] if b.get("accessory", {}).get("action_id") == "vacation_return"]
+    assert banner["accessory"]["text"]["text"] == "Ya regresé ▶️"
+    assert "Estás ausente — no recibirás pedidos de avance hasta que regreses." in banner["text"]["text"]
+    assert "I'm back" not in banner["text"]["text"]

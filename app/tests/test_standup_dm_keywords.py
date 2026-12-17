@@ -65,6 +65,7 @@ def world(monkeypatch):
     monkeypatch.setattr(core_db, "granted_scopes", lambda team_id: set())
     monkeypatch.setattr(core_db, "module_settings", lambda team_id: dict(state.settings))
     monkeypatch.setattr(core_db, "skip_today", lambda team_id, user_id, for_date=None: state.skips.append(user_id))
+    monkeypatch.setattr(core_db, "is_on_vacation", lambda team_id, user_id: bool(state.vacation and state.vacation[-1]))
     monkeypatch.setattr(core_db, "set_vacation", lambda team_id, user_id, on: state.vacation.append(on))
     monkeypatch.setattr(core_db, "upsert_member", lambda team_id, user_id, **kw: state.tz.append(kw.get("tz")))
     monkeypatch.setattr(
@@ -178,6 +179,60 @@ def test_standup_starts_a_standup(world, text):
     assert any("Time for " in t for t in _texts(world))
 
 
+@pytest.mark.parametrize("command", ["/standup", "/morgenruf-standup", "standup"])
+def test_manual_standup_respects_vacation(world, command):
+    def start():
+        if command == "standup":
+            _dm(world.app, command)
+        else:
+            body = {"command": command, "team_id": TEAM, "user_id": USER, "channel_id": "C1"}
+            world.app.dispatch(BoltRequest(body=json.dumps(body)))
+
+    world.vacation.append(True)
+    start()
+    assert _session() is None
+    assert world.posts == [
+        {
+            "channel": USER,
+            "text": '🏖️ Estás marcado ausente. Escribe "Ya regresé" para volver a recibir tu avance diario.',
+        }
+    ]
+    _dm(world.app, "Ya regresé")
+    start()
+    assert _session().questions == QUESTIONS
+
+
+@pytest.mark.parametrize(
+    ("command", "phrases"),
+    [
+        (
+            "away",
+            ["estoy ausente", "me voy de vacaciones", "voy de vacaciones", "de vacaciones", "estoy de vacaciones"],
+        ),
+        (
+            "back",
+            [
+                "Ya regresé",
+                "ya regrese",
+                "ya volví",
+                "ya volvi",
+                "volví",
+                "volvi",
+                "estoy de vuelta",
+                "de vuelta",
+                "regresé de vacaciones",
+                "regrese de vacaciones",
+            ],
+        ),
+    ],
+)
+def test_spanish_vacation_commands(command, phrases):
+    from src.modules.standup.handlers import match_dm_command
+
+    for phrase in phrases:
+        assert match_dm_command(phrase) == (command, ""), phrase
+
+
 @pytest.mark.parametrize("text", ["skip", "Skip.", "SKIP!"])
 def test_skip_skips_today(world, text):
     _dm(world.app, text)
@@ -200,14 +255,14 @@ def test_skip_skips_today(world, text):
 def test_vacation_phrases_mark_the_person_away(world, text):
     _dm(world.app, text)
     assert world.vacation == [True]
-    assert "Enjoy your vacation" in _texts(world)[0]
+    assert "Ya regresé" in _texts(world)[0]
 
 
 @pytest.mark.parametrize("text", ["I'm back", "im back!", "back from vacation", "I'm back from vacation."])
 def test_back_phrases_end_vacation(world, text):
     _dm(world.app, text)
     assert world.vacation == [False]
-    assert "Welcome back" in _texts(world)[0]
+    assert _texts(world) == ["✅ Bienvenido de vuelta — mañana volverás a recibir tu pedido de avance."]
 
 
 @pytest.mark.parametrize(

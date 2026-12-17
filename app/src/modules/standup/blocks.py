@@ -856,7 +856,7 @@ def standup_dm_message(questions: list[str], standup_name: str) -> dict:
                     {
                         "type": "button",
                         "action_id": "im_away",
-                        "text": {"type": "plain_text", "text": "I'm away", "emoji": True},
+                        "text": {"type": "plain_text", "text": "Estoy ausente", "emoji": True},
                         "value": "im_away",
                     },
                 ],
@@ -1491,7 +1491,7 @@ def app_home_view(
             {
                 "type": "button",
                 "action_id": "vacation_return",
-                "text": {"type": "plain_text", "text": "🏖️ I'm back", "emoji": True},
+                "text": {"type": "plain_text", "text": "Ya regresé", "emoji": True},
                 "style": "primary",
             },
             *([] if not is_admin else [configure_btn]),
@@ -1518,7 +1518,7 @@ def app_home_view(
             {
                 "type": "button",
                 "action_id": "im_away",
-                "text": {"type": "plain_text", "text": "🏖️ I'm away", "emoji": True},
+                "text": {"type": "plain_text", "text": "🏖️ Estoy ausente", "emoji": True},
                 "value": "away_today",
             },
             *([] if not is_admin else [configure_btn]),
@@ -1564,14 +1564,11 @@ def app_home_view(
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": (
-                        "I hope you'll be awesome when you get back. I won't bother you again until "
-                        "then. If you are already back, send me `I'm back` or click *I'm back*. 🏖️"
-                    ),
+                    "text": "🏖️ Estás ausente — no recibirás pedidos de avance hasta que regreses.",
                 },
                 "accessory": {
                     "type": "button",
-                    "text": {"type": "plain_text", "text": "I'm back ▶️", "emoji": True},
+                    "text": {"type": "plain_text", "text": "Ya regresé ▶️", "emoji": True},
                     "action_id": "vacation_return",
                     "style": "primary",
                 },
@@ -1792,7 +1789,7 @@ def app_home_view(
             "elements": [
                 {
                     "type": "mrkdwn",
-                    "text": "💡 Send me `standup` in a DM to start manually · `skip` to skip today · `I'm away` to go on vacation",
+                    "text": "💡 Send me `standup` in a DM to start manually · `skip` to skip today · `Estoy ausente` para marcar tu ausencia",
                 }
             ],
         }

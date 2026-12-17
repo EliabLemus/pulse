@@ -157,6 +157,7 @@ def test_scheduler_passes_unavailable_state_when_stale():
 
 def _run_manual(db_get=None, tasks=(), *, raises=False):
     db = MagicMock()
+    db.is_on_vacation.return_value = False
     db.get_standup_schedule.return_value = None
     db.get_schedule_for_user.return_value = {"id": 3, "name": "DSU", "channel_id": "C1", "questions": []}
     db.get_member_email.return_value = "ana@zubale.com"

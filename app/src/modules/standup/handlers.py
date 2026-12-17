@@ -21,6 +21,9 @@ from src.core.state import state_store
 
 logger = logging.getLogger(__name__)
 
+_VACATION_RETURNED = "✅ Bienvenido de vuelta — mañana volverás a recibir tu pedido de avance."
+_VACATION_AWAY = '🏖️ Estás marcado ausente. Escribe "Ya regresé" para volver a recibir tu avance diario.'
+
 # Cache daily thread parent message ts per channel: "team:channel:YYYY-MM-DD" -> ts
 _daily_thread_cache: dict[str, str] = {}
 
@@ -734,6 +737,20 @@ def _start_standup_session(user_id: str, team_id: str, client, schedule_id: int 
     button) we use that exact schedule and skip the user-to-schedule guess so
     members of multiple schedules land in the one they actually picked.
     """
+    try:
+        import src.core.db as db  # noqa: PLC0415
+
+        on_vacation = db.is_on_vacation(team_id, user_id)
+    except Exception as exc:
+        logger.warning("Could not check vacation status for %s: %s", user_id, exc)
+        on_vacation = False
+    if on_vacation:
+        try:
+            client.chat_postMessage(channel=user_id, text=_VACATION_AWAY)
+        except Exception as exc:
+            logger.warning("Could not send vacation notice to %s: %s", user_id, exc)
+        return
+
     cache_key = f"{team_id}:{user_id}"
     # An explicit "standup"/"start" from the user means they want to begin
     # (or restart) now. Silently clear any prior session — the old behavior
@@ -1790,6 +1807,11 @@ def register_handlers(app: App) -> None:
             db.set_vacation(team_id, user_id, False)
         except Exception as e:
             logger.warning("Unexpected error in handle_vacation_return clearing vacation: %s", e)
+        else:
+            try:
+                client.chat_postMessage(channel=user_id, text=_VACATION_RETURNED)
+            except Exception as exc:
+                logger.warning("Could not send vacation return confirmation to %s: %s", user_id, exc)
         handle_app_home({"user": user_id, "team": team_id}, client, body={"team_id": team_id})
 
     @app.action("im_away")
@@ -1807,10 +1829,7 @@ def register_handlers(app: App) -> None:
         # Clear any active session
         cache_key = f"{team_id}:{user_id}"
         state_store.clear(cache_key)
-        client.chat_postMessage(
-            channel=user_id,
-            text="🏖️ Got it! You're marked as away. I won't send you standups until you're back.\nMessage me *I'm back* or click the button in App Home when you return.",
-        )
+        client.chat_postMessage(channel=user_id, text=_VACATION_AWAY)
         # Refresh App Home to show "I'm back" state
         handle_app_home({"user": user_id, "team": team_id}, client, body={"team_id": team_id})
 
@@ -3176,6 +3195,11 @@ _AWAY_PHRASES = frozenset(
         "i'm going on vacation",
         "im going on vacation",
         "going on vacation",
+        "estoy ausente",
+        "me voy de vacaciones",
+        "voy de vacaciones",
+        "de vacaciones",
+        "estoy de vacaciones",
     }
 )
 _BACK_PHRASES = frozenset(
@@ -3185,6 +3209,16 @@ _BACK_PHRASES = frozenset(
         "i'm back from vacation",
         "im back from vacation",
         "back from vacation",
+        "ya regresé",
+        "ya regrese",
+        "ya volví",
+        "ya volvi",
+        "volví",
+        "volvi",
+        "estoy de vuelta",
+        "de vuelta",
+        "regresé de vacaciones",
+        "regrese de vacaciones",
     }
 )
 _KEYWORDS = {"help": "help", "standup": "standup", "skip": "skip"}
@@ -3404,7 +3438,7 @@ def _dm_away(ctx, in_session: bool) -> None:
     if in_session:
         # Same as the "I'm away" button on the standup DM.
         state_store.clear(f"{ctx.team_id}:{ctx.user_id}")
-    _reply(ctx, "🌴 Enjoy your vacation! I won't bother you until you're back. Message me *I'm back* when you return.")
+    _reply(ctx, _VACATION_AWAY)
 
 
 def _dm_back(ctx, in_session: bool) -> None:
@@ -3414,7 +3448,10 @@ def _dm_back(ctx, in_session: bool) -> None:
         db.set_vacation(ctx.team_id, ctx.user_id, False)
     except Exception as e:
         logger.warning("Unexpected error in DM back clearing vacation: %s", e)
-    _reply(ctx, "🎉 Welcome back! You're all set for standups again." + (f"\n\n{_STILL_OPEN}" if in_session else ""))
+        _reply(ctx, "No se pudo registrar tu regreso. Inténtalo de nuevo.")
+        return
+    suffix = "\n\nTu avance sigue abierto. Responde a la pregunta anterior para continuar." if in_session else ""
+    _reply(ctx, _VACATION_RETURNED + suffix)
 
 
 def _dm_timezone(ctx, tz_str: str, in_session: bool) -> None:

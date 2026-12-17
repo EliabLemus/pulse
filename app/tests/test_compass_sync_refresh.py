@@ -84,6 +84,7 @@ def _run_start_standup(monkeypatch, *, refresh_events, email: str | None = "ana@
     """Drive _start_standup_session with every seam faked; return events."""
     events: list[str] = []
     fake_db = SimpleNamespace(
+        is_on_vacation=lambda team_id, uid: False,
         get_standup_schedule=lambda team_id, sid: {
             "id": 1,
             "name": "Morning Standup",
@@ -140,6 +141,7 @@ def test_sync_refresh_runs_before_snapshot_read(monkeypatch):
     monkeypatch.setenv("COMPASS_API_KEY", "cmp_test")
     monkeypatch.setattr(context_worker, "refresh_snapshots_now", spy)
     fake_db = SimpleNamespace(
+        is_on_vacation=lambda team_id, uid: False,
         get_standup_schedule=lambda team_id, sid: {"id": 1, "name": "S", "channel_id": "C1", "questions": []},
         get_schedule_for_user=lambda team_id, uid: None,
         get_workspace_config=lambda team_id: {},

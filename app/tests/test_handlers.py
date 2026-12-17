@@ -161,6 +161,7 @@ class TestStartStandupSession:
         """
         client = MagicMock()
         db_mock = MagicMock()
+        db_mock.is_on_vacation.return_value = False
         db_mock.get_schedule_for_user.return_value = None
         db_mock.get_workspace_config.return_value = {"channel_id": "C1", "questions": ["Q1", "Q2", "Q3"]}
 
@@ -194,6 +195,7 @@ class TestStartStandupSession:
         """
         client = MagicMock()
         db_mock = MagicMock()
+        db_mock.is_on_vacation.return_value = False
         db_mock.get_schedule_for_user.return_value = {
             "id": 1,
             "channel_id": "C1",
@@ -231,6 +233,7 @@ class TestStartStandupSession:
         _ss_mock.get_session.return_value = None
         client = MagicMock()
         db_mock = MagicMock()
+        db_mock.is_on_vacation.return_value = False
         db_mock.get_workspace_config.return_value = {"channel_id": "C1", "questions": ["Q1", "Q2", "Q3"]}
 
         # Patch state_store.start to return a real UserSession
