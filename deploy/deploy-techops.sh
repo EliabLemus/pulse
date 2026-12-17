@@ -41,9 +41,12 @@ fi
 [[ "$APP_URL" == https://* && "$APP_URL" != */ ]] || { printf 'APP_URL must be an HTTPS base URL without a trailing slash\n' >&2; exit 2; }
 [[ "$DATABASE_URL" != *'***'* && "$DATABASE_URL" != *"$PULSE_DB_PASSWORD"* ]] && { printf 'DATABASE_URL does not contain the configured database password\n' >&2; exit 2; }
 
-# The long-lived app only receives a nonsecret sentinel. Compass writes are made
-# by deploy/run-compass-comment-worker.sh through one docker exec process.
-COMPASS_API_KEY='***'
+# Since 2026-12-17 the app also runs the in-app synchronous snapshot refresh, so
+# it receives the real MCP key from the env-file when present (owner-approved).
+# Sentinel fallback keeps compose interpolation satisfied in fresh checkouts.
+_COMPASS_KEY_LINE=$(grep -E '^COMPASS_API_KEY=cmp_' "$ENV_FILE" | head -1 || true)
+COMPASS_API_KEY="${_COMPASS_KEY_LINE#COMPASS_API_KEY=}"
+[[ "$COMPASS_API_KEY" == cmp_* ]] || COMPASS_API_KEY='***'
 export COMPASS_API_KEY
 export COMPASS_TEAM="${COMPASS_TEAM:-techops}"
 PULSE_RELEASE_SHA="g$(git -C "$(dirname "$SCRIPT_DIR")" rev-parse --short=12 HEAD)"
