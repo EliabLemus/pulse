@@ -61,7 +61,13 @@ class TestScheduledDmBlocking:
 
     def test_same_standup_in_progress_blocks(self, store):
         self._started(store, 1, T0)
-        assert store.blocks_scheduled_dm("T1:U1", 1, now=T0 + timedelta(hours=6)) is True
+        assert store.blocks_scheduled_dm("T1:U1", 1, now=T0 + timedelta(hours=1)) is True
+
+    def test_stale_session_for_the_same_standup_does_not_block_tomorrows_dm(self, store):
+        # 2026-12-18 incident: a wizard session left open since YESTERDAY
+        # suppressed every subsequent scheduled DM for the same schedule.
+        self._started(store, 1, T0)
+        assert store.blocks_scheduled_dm("T1:U1", 1, now=T0 + timedelta(days=1)) is False
 
     def test_recent_session_for_another_standup_blocks(self, store):
         self._started(store, 1, T0)

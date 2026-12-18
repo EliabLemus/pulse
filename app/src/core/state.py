@@ -248,9 +248,10 @@ class StateStore:
         session = self.get(cache_key)
         if session is None:
             return False
-        if schedule_id is not None and session.schedule_id == schedule_id:
-            return True
         now = now or datetime.now(timezone.utc)
+        # A matching schedule_id blocks only within the same freshness window
+        # as any other session: DM retries happen within minutes, but a
+        # session abandoned YESTERDAY must not swallow today's scheduled DM.
         return now - session.started_at < OTHER_STANDUP_BLOCK
 
 
