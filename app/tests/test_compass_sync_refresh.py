@@ -1,9 +1,9 @@
-"""Synchronous Compass snapshot refresh on standup start.
+"""Background Compass snapshot refresh on standup start.
 
 Contract:
 - refresh_snapshots_now is fail-open: missing key or any exception returns
   False without raising;
-- _start_standup_session triggers the synchronous refresh BEFORE reading the
+- _start_standup_session sends the DM before refreshing the
   Postgres snapshot, only when an email and COMPASS_API_KEY are present;
 - COMPASS_SYNC_REFRESH=0 disables it;
 - every seam (Slack, DB, state store, blocks) is monkeypatched.
@@ -68,6 +68,12 @@ class FakeStateStore:
     def __init__(self):
         self.started: list[dict] = []
 
+    def get(self, cache_key):
+        return SimpleNamespace(**self.started[-1])
+
+    def save(self, session):
+        self.started[-1] = vars(session)
+
     def is_active(self, cache_key):
         return False
 
@@ -75,7 +81,7 @@ class FakeStateStore:
         pass
 
     def start(self, cache_key, channel, **kwargs):
-        session = SimpleNamespace(cache_key=cache_key, channel=channel, **kwargs)
+        session = SimpleNamespace(cache_key=cache_key, channel=channel, started_at=None, **kwargs)
         self.started.append(vars(session))
         return session
 
@@ -129,7 +135,7 @@ def _run_start_standup(monkeypatch, *, refresh_events, email: str | None = "ana@
     return events
 
 
-def test_sync_refresh_runs_before_snapshot_read(monkeypatch):
+def test_refresh_runs_after_snapshot_read_and_dm(monkeypatch):
     events: list[str] = []
 
     def spy(team_id):
@@ -146,6 +152,7 @@ def test_sync_refresh_runs_before_snapshot_read(monkeypatch):
         get_schedule_for_user=lambda team_id, uid: None,
         get_workspace_config=lambda team_id: {},
         get_member_email=lambda team_id, uid: "ana@zubale.com",
+        stale_compass_snapshot_teams=lambda: [],
     )
     import src.core as core_pkg
 
@@ -162,9 +169,16 @@ def test_sync_refresh_runs_before_snapshot_read(monkeypatch):
 
     monkeypatch.setattr(blocks_mod, "standup_dm_message", lambda questions, name: {"blocks": []})
 
-    handlers._start_standup_session("U1", "T1", MagicMock(), schedule_id=1)
+    import concurrent.futures
 
-    assert events == ["refresh", "compass"]
+    executor = MagicMock()
+    executor.submit.side_effect = lambda fn, *args: fn(*args)
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", lambda **kw: executor)
+    slack = MagicMock()
+    slack.chat_postMessage.side_effect = lambda **kw: events.append("dm")
+    handlers._start_standup_session("U1", "T1", slack, schedule_id=1)
+
+    assert events == ["compass", "dm", "refresh", "compass"]
 
 
 def test_kill_switch_disables_sync_refresh(monkeypatch):
