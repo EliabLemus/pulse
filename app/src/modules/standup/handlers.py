@@ -802,6 +802,7 @@ def _start_standup_session(user_id: str, team_id: str, client, schedule_id: int 
     # three-field modal even when fresh Compass snapshots existed.
     compass_tasks: list[dict] = []
     ctx_state = "unavailable"
+    email = None
     try:
         import src.core.db as db  # noqa: PLC0415
         from src.core.state import context_state  # noqa: PLC0415
@@ -812,25 +813,6 @@ def _start_standup_session(user_id: str, team_id: str, client, schedule_id: int 
 
         email = db.get_member_email(team_id, user_id)
         if email:
-            if os.environ.get("COMPASS_SYNC_REFRESH", "") != "0" and os.environ.get("COMPASS_API_KEY"):
-                from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-
-                from src.modules.standup.context_worker import refresh_snapshots_now  # noqa: PLC0415
-
-                executor = ThreadPoolExecutor(max_workers=1)
-                try:
-                    future = executor.submit(refresh_snapshots_now, team_id)
-                    try:
-                        future.result(timeout=10)
-                    except TimeoutError:
-                        logger.warning(
-                            "Synchronous Compass refresh timed out after 10s for %s; using existing snapshot",
-                            team_id,
-                        )
-                    except Exception as refresh_exc:
-                        logger.warning("Synchronous Compass refresh failed for %s: %s", team_id, refresh_exc)
-                finally:
-                    executor.shutdown(wait=False)
             context = compass_context_for_members(
                 SnapshotCompassClient(team_id),
                 [{"user_id": user_id, "email": email}],
@@ -861,25 +843,29 @@ def _start_standup_session(user_id: str, team_id: str, client, schedule_id: int 
         text=f"🌅 Time for {session.standup_name or 'your standup'}",
         blocks=dm["blocks"],
     )
+    if email:
+        _queue_compass_refresh(team_id, user_id, session)
 
 
-def _refresh_session_compass_tasks(team_id: str, user_id: str, session, timeout: float = 10) -> None:
-    """Refresh an existing session's compass_tasks snapshot in place.
-
-    A session started by the morning DM carries the tickets as of that send.
-    When the user later clicks the respond button, tasks moved to in-progress
-    since then would be invisible. Refresh synchronously, fail-open: on any
-    failure the existing snapshot stays and the wizard renders as before.
-    ``timeout`` caps the wait — the default matches ``_start_standup_session``
-    (10 s); the ``fill_in_form`` caller passes 2 because its ``trigger_id``
-    gives ``views_open`` a much shorter window.
-    """
+def _queue_compass_refresh(team_id: str, user_id: str, session) -> None:
+    """Submit after Slack opens the modal or sends the DM so Compass latency cannot expire the trigger."""
     if os.environ.get("COMPASS_SYNC_REFRESH", "") == "0" or not os.environ.get("COMPASS_API_KEY"):
         return
-    try:
-        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-        from concurrent.futures import TimeoutError as FuturesTimeout  # noqa: PLC0415
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
+    try:
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            executor.submit(_refresh_session_compass_tasks, team_id, user_id, session)
+        finally:
+            executor.shutdown(wait=False)
+    except Exception as exc:
+        logger.warning("Could not submit Compass refresh for %s/%s: %s", team_id, user_id, exc)
+
+
+def _refresh_session_compass_tasks(team_id: str, user_id: str, session) -> None:
+    """Refresh just the Compass snapshot of the still-active session."""
+    try:
         import src.core.db as db  # noqa: PLC0415
         from src.modules.standup.compass_context import (  # noqa: PLC0415
             SnapshotCompassClient,
@@ -888,25 +874,8 @@ def _refresh_session_compass_tasks(team_id: str, user_id: str, session, timeout:
         from src.modules.standup.context_worker import refresh_snapshots_now  # noqa: PLC0415
 
         email = db.get_member_email(team_id, user_id)
-        if not email:
+        if not email or not refresh_snapshots_now(team_id):
             return
-        executor = ThreadPoolExecutor(max_workers=1)
-        try:
-            future = executor.submit(refresh_snapshots_now, team_id)
-            try:
-                future.result(timeout=timeout)
-            except FuturesTimeout:
-                logger.warning(
-                    "Synchronous Compass refresh timed out after %gs for %s; using existing snapshot",
-                    timeout,
-                    team_id,
-                )
-                return
-            except Exception as refresh_exc:
-                logger.warning("Synchronous Compass refresh failed for %s: %s", team_id, refresh_exc)
-                return
-        finally:
-            executor.shutdown(wait=False)
         context = compass_context_for_members(
             SnapshotCompassClient(team_id),
             [{"user_id": user_id, "email": email}],
@@ -915,6 +884,10 @@ def _refresh_session_compass_tasks(team_id: str, user_id: str, session, timeout:
         tasks = context.get(user_id)
         if tasks is None:
             return  # snapshot unavailable: keep the session's existing tickets
+        current = state_store.get(session.cache_key)
+        if current is None or current.started_at != session.started_at:
+            return
+        session = current
         was_empty = not session.compass_tasks
         session.compass_tasks = tasks
         if was_empty and tasks:
@@ -1954,20 +1927,13 @@ def register_handlers(app: App) -> None:
 
         import src.modules.standup.blocks as _blocks  # noqa: PLC0415
 
-        # A session known to carry Compass context — open tasks now, or a
-        # snapshot that read fresh-empty at the morning send — refreshes
-        # BEFORE the guided/legacy decision: tasks moved to in-progress since
-        # then must be visible. Sessions with no Compass context stay legacy.
-        if session.compass_tasks or session.compass_context_state == "fresh_empty":
+        refresh_compass = bool(session.compass_tasks) or session.compass_context_state == "fresh_empty"
+        if refresh_compass:
             # Reopening a wizard abandoned past its TTL starts over: its step
             # renders a sprint snapshot that may no longer match Compass.
             if state_store.clear_guided_wizard_if_expired(cache_key):
                 _say_session_expired(client, user_id)
                 return
-            # The session may hold a snapshot from the morning DM. Tasks moved
-            # to in-progress after that send must be visible here, so refresh
-            # synchronously (fail-open, capped) before rendering the wizard.
-            _refresh_session_compass_tasks(team_id, user_id, session, timeout=2)
         if session.compass_tasks:
             modal = _blocks.guided_standup_modal(
                 session.standup_name or "Standup",
@@ -1977,6 +1943,7 @@ def register_handlers(app: App) -> None:
             )
             modal["private_metadata"] = cache_key
             client.views_open(trigger_id=body["trigger_id"], view=modal)
+            _queue_compass_refresh(team_id, user_id, session)
             return
 
         # Try to prefill with previous answers (if enabled for this standup)
@@ -2001,6 +1968,8 @@ def register_handlers(app: App) -> None:
         )
         modal["private_metadata"] = cache_key
         client.views_open(trigger_id=body["trigger_id"], view=modal)
+        if refresh_compass:
+            _queue_compass_refresh(team_id, user_id, session)
 
     @app.action("open_create_standup")
     def handle_open_create_standup(ack, body, client):  # noqa: ANN001

@@ -1014,11 +1014,17 @@ class TestNoBlockersToggle:
 
 
 class TestFillInFormRefreshesCompassContext:
-    """Routing (guided vs legacy) happens only after the refresh attempt (AC1)."""
+    """Open from the current snapshot, then refresh for subsequent renders."""
+
+    @pytest.fixture
+    def inline_refresh(self):
+        with patch("concurrent.futures.ThreadPoolExecutor") as executor:
+            executor.return_value.submit.side_effect = lambda fn, *args: fn(*args)
+            yield
 
     _ENV = {"COMPASS_API_KEY": "k", "COMPASS_TEAM": "TECH"}
 
-    def test_fresh_empty_session_opens_guided_after_refresh(self):
+    def test_fresh_empty_session_opens_legacy_before_refresh(self, inline_refresh):
         _guided_session(compass_tasks=[], compass_context_state="fresh_empty")
         client = MagicMock()
         new_tasks = [{"key": "TECH-12", "title": "nueva", "statusCategory": "active"}]
@@ -1037,11 +1043,11 @@ class TestFillInFormRefreshesCompassContext:
 
         refresh.assert_called_once()
         view = client.views_open.call_args.kwargs["view"]
-        assert view["callback_id"] == "guided_standup_modal"
-        assert _has_block(view, "progress_TECH-12")
+        assert view["callback_id"] == "standup_form_modal"
+        assert handlers.state_store.get("T1:U1").compass_tasks == new_tasks
         assert view["private_metadata"] == "T1:U1"
 
-    def test_still_empty_session_opens_the_legacy_form(self):
+    def test_still_empty_session_opens_the_legacy_form(self, inline_refresh):
         _guided_session(compass_tasks=[], compass_context_state="fresh_empty")
         client = MagicMock()
 
@@ -1064,7 +1070,7 @@ class TestFillInFormRefreshesCompassContext:
             patch("src.modules.standup.handlers.os.environ", self._ENV),
             patch.object(
                 handlers,
-                "_refresh_session_compass_tasks",
+                "_queue_compass_refresh",
                 side_effect=AssertionError("legacy sessions must not refresh"),
             ),
         ):
@@ -1073,15 +1079,21 @@ class TestFillInFormRefreshesCompassContext:
 
         assert client.views_open.call_args.kwargs["view"]["callback_id"] == "standup_form_modal"
 
-    def test_refresh_from_fill_in_form_is_capped_at_two_seconds(self):
+    def test_modal_opens_before_a_slow_refresh(self):
         """The trigger_id window is short: a hanging refresh must not eat it."""
         import time
+        from threading import Event
 
+        refreshed = Event()
+        order = []
         _guided_session(compass_tasks=[{"key": "TECH-8", "title": "old"}])
         client = MagicMock()
 
+        client.views_open.side_effect = lambda **kwargs: order.append("open")
+
         def hanging_refresh(team_id):  # noqa: ANN001
-            time.sleep(3)
+            order.append("refresh")
+            time.sleep(3.1)
             return True
 
         with (
@@ -1089,20 +1101,24 @@ class TestFillInFormRefreshesCompassContext:
             patch("src.modules.standup.context_worker.refresh_snapshots_now", hanging_refresh),
             patch(
                 "src.modules.standup.compass_context.compass_context_for_members",
-                return_value={"U1": [{"key": "TECH-8"}]},
+                return_value={"U1": [{"key": "TECH-12"}]},
             ),
             patch("src.modules.standup.handlers.os.environ", self._ENV),
         ):
-            started = time.monotonic()
-            registered = _registered()
-            registered[("action", "fill_in_form")](AckRecorder(), _form_body(), client)
-            elapsed = time.monotonic() - started
+            save = handlers.state_store.save
+            with patch.object(handlers.state_store, "save", side_effect=lambda s: (save(s), refreshed.set())):
+                started = time.monotonic()
+                registered = _registered()
+                registered[("action", "fill_in_form")](AckRecorder(), _form_body(), client)
+                elapsed = time.monotonic() - started
+                assert refreshed.wait(5)
 
-        assert elapsed < 2.9, f"fill_in_form blocked {elapsed:.2f}s behind a hanging refresh"
-        # Fail-open: the modal still opens from the existing session data.
-        assert client.views_open.call_args.kwargs["view"]["callback_id"] == "guided_standup_modal"
+        assert order == ["open", "refresh"]
+        assert handlers.state_store.get("T1:U1").compass_tasks == [{"key": "TECH-12"}]
+        assert elapsed < 3
+        assert _has_block(client.views_open.call_args.kwargs["view"], "progress_TECH-8")
 
-    def test_refresh_failure_from_fill_in_form_still_opens_the_modal(self):
+    def test_refresh_failure_from_fill_in_form_still_opens_the_modal(self, inline_refresh, caplog):
         _guided_session(compass_tasks=[{"key": "TECH-8", "title": "old"}])
         client = MagicMock()
 
@@ -1114,9 +1130,10 @@ class TestFillInFormRefreshesCompassContext:
             registered = _registered()
             registered[("action", "fill_in_form")](AckRecorder(), _form_body(), client)
 
-        assert client.views_open.call_args.kwargs["view"]["callback_id"] == "guided_standup_modal"
+        assert _has_block(client.views_open.call_args.kwargs["view"], "progress_TECH-8")
+        assert "Could not refresh Compass tasks for T1/U1: down" in caplog.text
 
-    def test_empty_to_nonempty_transition_resets_the_wizard_ttl(self):
+    def test_empty_to_nonempty_transition_resets_the_wizard_ttl(self, inline_refresh):
         """A stale fresh-empty session must not TTL-expire on first submission."""
         from datetime import datetime, timedelta, timezone
 
@@ -1140,7 +1157,7 @@ class TestFillInFormRefreshesCompassContext:
             registered = _registered()
             registered[("action", "fill_in_form")](AckRecorder(), _form_body(), client)
 
-        assert client.views_open.call_args.kwargs["view"]["callback_id"] == "guided_standup_modal"
+        assert client.views_open.call_args.kwargs["view"]["callback_id"] == "standup_form_modal"
         session = handlers.state_store.get("T1:U1")
         assert session is not None
         assert session.compass_tasks
@@ -1202,6 +1219,6 @@ class TestRefreshSessionCompassTasks:
         session.compass_tasks = [{"key": "TECH-8", "title": "old", "statusCategory": "active"}]
 
         with patch("src.modules.standup.handlers.os.environ", {}):
-            handlers._refresh_session_compass_tasks("T1", "U1", session)
+            handlers._queue_compass_refresh("T1", "U1", session)
 
         assert [t["key"] for t in session.compass_tasks] == ["TECH-8"]
